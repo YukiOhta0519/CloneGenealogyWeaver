@@ -3,7 +3,7 @@ use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use sha2::{Digest, Sha256};
 
 use crate::config::{PluginSection, resolve_path, resolve_program};
@@ -14,7 +14,6 @@ use crate::plugin::{
 };
 use crate::process::{Interrupt, ProgramEnd, ProgramSpec, run_program};
 
-const TOKENIZER_JAR: &str = "tokenizers/Java/Java_tokenizer.jar";
 const ANTLR_JAR: &str = "lib/antlr-4.8-modified.jar";
 const DETECTOR_JAR: &str = "modules/msccd_detector.jar";
 const DEFAULT_KEYWORDS: &str = "grammarDefinations/java/Java.reserved";
@@ -46,6 +45,7 @@ pub struct Msccd {
     java: PathBuf,
     java_version: String,
     msccd_dir: PathBuf,
+    tokenizer: String,
     keywords: PathBuf,
     sha256: BTreeMap<String, String>,
     heap_tokenizer: String,
@@ -54,7 +54,7 @@ pub struct Msccd {
     min_tokens_for_bags: i64,
     threshold: f64,
     max_round: i64,
-    extension: String,
+    extensions: Vec<String>,
     threads_tokenizer: i64,
     threads_detection: i64,
 }
@@ -74,19 +74,36 @@ impl Msccd {
                 msccd_dir.display()
             );
         }
+        let tokenizer = items.string("tokenizer")?.unwrap_or("Java");
+        // 英数字と `_` に限るのは，名前を jar のパスと `-cp` に入れるので，`/` や `:` で別の場所を指させないためである
+        if tokenizer.is_empty()
+            || !tokenizer
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            bail!(
+                "{label} `tokenizer` of msccd must be letters, digits, or `_`, not {tokenizer:?}"
+            );
+        }
+        // 既定を msccd_dir から読むのは，既定のファイルが MSCCD のリポジトリの中にあるからである．
+        // 既定を Java だけに持つのは，ほかの言語に Java の予約語の表を渡すと，tokenizer が止まらずに結果が変わるからである．
+        let keywords = match (items.string("keywordsList")?, tokenizer) {
+            (Some(value), _) => resolve_path(base_dir, value),
+            (None, "Java") => msccd_dir.join(DEFAULT_KEYWORDS),
+            (None, _) => bail!(
+                "{label} msccd needs `keywordsList` for tokenizer {tokenizer:?}; \
+                 only \"Java\" has a default"
+            ),
+        };
+        let tokenizer_jar = tokenizer_jar(tokenizer);
         let mut sha256 = BTreeMap::new();
-        for jar in [TOKENIZER_JAR, ANTLR_JAR, DETECTOR_JAR] {
+        for jar in [tokenizer_jar.as_str(), ANTLR_JAR, DETECTOR_JAR] {
             let path = msccd_dir.join(jar);
             let bytes = std::fs::read(&path)
                 .with_context(|| format!("{label} cannot read {} of MSCCD", path.display()))?;
             sha256.insert(path.to_string_lossy().into_owned(), hex_sha256(&bytes));
         }
 
-        // 既定を msccd_dir から読むのは，既定のファイルが MSCCD のリポジトリの中にあるからである．
-        let keywords = match items.string("keywordsList")? {
-            Some(value) => resolve_path(base_dir, value),
-            None => msccd_dir.join(DEFAULT_KEYWORDS),
-        };
         let keywords = std::fs::canonicalize(&keywords).with_context(|| {
             format!("{label} cannot resolve keywordsList {}", keywords.display())
         })?;
@@ -121,19 +138,11 @@ impl Msccd {
         if !(threshold > 0.0 && threshold <= 1.0) {
             bail!("{label} `detectionThreshold` of msccd must be greater than 0 and at most 1");
         }
-        let extension = items.string("languageExtensionName")?.unwrap_or(".java");
-        // 設定で止めるのは，リンクの名前に拡張子を付け，fileList.txt にカンマと改行で区切って書くからである．
-        if extension.is_empty() || extension.contains(['/', ',', '\n', '\r', '\0']) {
-            bail!(
-                "{label} `languageExtensionName` of msccd must be a nonempty name part \
-                 without `/`, `,`, or line breaks, not {extension:?}"
-            );
-        }
-        // Java だけにするのは，ほかの言語の tokenizer の jar の名前と呼び方を確かめていないからである．
-        let tokenizer = items.string("tokenizer")?.unwrap_or("Java");
-        if tokenizer != "Java" {
-            bail!("{label} `tokenizer` of msccd supports only \"Java\", not {tokenizer:?}");
-        }
+        let extensions = items
+            .strings("languageExtensionName")?
+            .unwrap_or_else(|| vec![".java"]);
+        check_extensions(&extensions)
+            .map_err(|problem| anyhow!("{label} `languageExtensionName` of msccd {problem}"))?;
 
         let java = resolve_program(base_dir, items.string("java")?.unwrap_or("java"))
             .with_context(|| format!("{label} `java` of msccd"))?;
@@ -144,6 +153,7 @@ impl Msccd {
             java,
             java_version,
             msccd_dir,
+            tokenizer: tokenizer.to_string(),
             keywords,
             sha256,
             heap_tokenizer,
@@ -152,7 +162,7 @@ impl Msccd {
             min_tokens_for_bags,
             threshold,
             max_round,
-            extension: extension.to_string(),
+            extensions: extensions.into_iter().map(str::to_string).collect(),
             threads_tokenizer,
             threads_detection,
         })
@@ -239,6 +249,42 @@ fn is_heap(value: &str) -> bool {
     })
 }
 
+fn tokenizer_jar(tokenizer: &str) -> String {
+    format!("tokenizers/{tokenizer}/{tokenizer}_tokenizer.jar")
+}
+
+/// 1 つが別の末尾になる組を止めるのは，1 つのファイルに当たる拡張子を 1 つに決め，リンクの名前に付けるためである．
+/// 設定で止めるのは，リンクの名前に拡張子を付け，fileList.txt にカンマと改行で区切って書くからである．
+fn check_extensions(extensions: &[&str]) -> Result<(), String> {
+    if extensions.is_empty() {
+        return Err("must name at least one extension".to_string());
+    }
+    for extension in extensions {
+        if extension.is_empty() || extension.contains(['/', ',', '\n', '\r', '\0']) {
+            return Err(format!(
+                "must be nonempty name parts without `/`, `,`, or line breaks, not {extension:?}"
+            ));
+        }
+    }
+    for (i, a) in extensions.iter().enumerate() {
+        for (j, b) in extensions.iter().enumerate() {
+            if i != j && a.ends_with(b) {
+                return Err(format!(
+                    "has {a:?} ending with {b:?}, so a file could match both"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn matching_extension<'e>(path: &[u8], extensions: &'e [String]) -> Option<&'e str> {
+    extensions
+        .iter()
+        .find(|extension| path.ends_with(extension.as_bytes()))
+        .map(String::as_str)
+}
+
 fn hex_sha256(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
@@ -255,7 +301,7 @@ impl Detector for Msccd {
             "java": self.java.to_string_lossy(),
             "java_version": self.java_version,
             "keywordsList": self.keywords.to_string_lossy(),
-            "languageExtensionName": self.extension,
+            "languageExtensionName": self.extensions,
             "maxRound": self.max_round,
             "minTokens": self.min_tokens,
             "minTokensForBagGeneration": self.min_tokens_for_bags,
@@ -263,7 +309,7 @@ impl Detector for Msccd {
             "sha256": self.sha256,
             "threadNum_detection": self.threads_detection,
             "threadNum_tokenizer": self.threads_tokenizer,
-            "tokenizer": "Java",
+            "tokenizer": self.tokenizer,
         })
     }
 
@@ -272,18 +318,20 @@ impl Detector for Msccd {
         call: &PluginCall,
         scope: &[Vec<u8>],
     ) -> Result<Vec<RawPair>, PluginError> {
-        let files: Vec<&[u8]> = scope
+        let files: Vec<(&[u8], &str)> = scope
             .iter()
-            .map(Vec::as_slice)
-            .filter(|path| path.ends_with(self.extension.as_bytes()))
+            .filter_map(|path| {
+                matching_extension(path, &self.extensions)
+                    .map(|extension| (path.as_slice(), extension))
+            })
             .collect();
         if files.is_empty() {
             return Ok(Vec::new());
         }
         // 通し番号の名前のリンクにするのは，fileList.txt がカンマと改行で区切り，パスのカンマを書けないからである．
         let mut list = String::new();
-        for (i, path) in files.iter().enumerate() {
-            let name = format!("{:06}{}", i + 1, self.extension);
+        for (i, (path, extension)) in files.iter().enumerate() {
+            let name = format!("{:06}{extension}", i + 1);
             let target = call.work_tree.join(OsStr::from_bytes(path));
             std::os::unix::fs::symlink(&target, call.temp_dir.join(&name)).map_err(failed(
                 &format!("cannot link {name} to {}", target.display()),
@@ -293,7 +341,7 @@ impl Detector for Msccd {
         write(call.temp_dir, "fileList.txt", list.as_bytes())?;
 
         let dir = &self.msccd_dir;
-        let mut classpath = dir.join(TOKENIZER_JAR).into_os_string();
+        let mut classpath = dir.join(tokenizer_jar(&self.tokenizer)).into_os_string();
         classpath.push(":");
         classpath.push(dir.join(ANTLR_JAR));
         let tokenizer_args: Vec<OsString> = vec![
@@ -339,14 +387,14 @@ impl Detector for Msccd {
                 let count = match counts.get(&bag.file) {
                     Some(count) => *count,
                     None => {
-                        let path = call.work_tree.join(OsStr::from_bytes(files[bag.file]));
+                        let path = call.work_tree.join(OsStr::from_bytes(files[bag.file].0));
                         let bytes = std::fs::read(&path)
                             .map_err(failed(&format!("cannot read {}", path.display())))?;
                         *counts.entry(bag.file).or_insert(LineCount::of(&bytes))
                     }
                 };
                 Ok(RawFragment {
-                    path: files[bag.file].to_vec(),
+                    path: files[bag.file].0.to_vec(),
                     start: bag.start,
                     end: count.fix_end(bag.end),
                 })
@@ -553,6 +601,30 @@ mod tests {
         assert_eq!(java_major("openjdk version \"25\" 2025-09-16"), Some(25));
         assert_eq!(java_major("no version here"), None);
         assert_eq!(java_major("version \"x\""), None);
+    }
+
+    #[test]
+    fn extensions_that_one_file_could_match_twice_are_refused() {
+        assert!(check_extensions(&[".java"]).is_ok());
+        assert!(check_extensions(&[".cjs", ".es6", ".js", ".jsm", ".jsx", ".mjs"]).is_ok());
+        assert!(check_extensions(&[".cts", ".mts", ".ts", ".tsx"]).is_ok());
+        assert!(check_extensions(&[]).is_err());
+        assert!(check_extensions(&[".ts", ".d.ts"]).is_err());
+        assert!(check_extensions(&[".js", ".js"]).is_err());
+        assert!(check_extensions(&["js", ".js"]).is_err());
+        for bad in ["", ".a,b", "a/b", ".a\n"] {
+            assert!(check_extensions(&[".java", bad]).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_takes_the_extension_it_ends_with() {
+        let extensions: Vec<String> = [".js", ".jsx", ".mjs"].map(String::from).to_vec();
+        assert_eq!(matching_extension(b"src/a.jsx", &extensions), Some(".jsx"));
+        assert_eq!(matching_extension(b"src/a.mjs", &extensions), Some(".mjs"));
+        assert_eq!(matching_extension(b"src/a.js", &extensions), Some(".js"));
+        assert_eq!(matching_extension(b"src/a.cjs", &extensions), None);
+        assert_eq!(matching_extension(b"src/a.JS", &extensions), None);
     }
 
     #[test]

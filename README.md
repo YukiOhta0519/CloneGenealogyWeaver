@@ -97,6 +97,8 @@ claim_name = "owner.repository"
 - `[classifiers.<名前>]` の節を書いたプラグインだけを使います．どれも書かなければ，範囲は全部のファイルになります．
 - 分類のプラグインは `claim`，`test_path`，`generated`，`vendor`，`fixture` です．
 - MSCCD の項目の名前は，MSCCD の `config.json` に合わせています．書かなければ，`minTokens` 20，`minTokensForBagGeneration` 20，`detectionThreshold` 0.7，`maxRound` 4，スレッド数 8 と 8 です．
+- Java のほかの言語は，MSCCD の手順で作った tokenizer の名前を `tokenizer` に書きます．jar は `msccd_dir` の `tokenizers/<名前>/<名前>_tokenizer.jar` から読みます．予約語の表の既定は Java のものだけなので，`keywordsList` も書いてください．
+- `languageExtensionName` は，`[".js", ".jsx"]` のように配列でも書けます．`.ts` と `.d.ts` のように，1 つが別の末尾になる拡張子は並べられません．
 - tokenizer は 1 回の呼び出しに少なくとも 5 秒ほどかかるので，`timeout_secs` はそれより長くしてください．
 - 知らない項目があれば，データベースを作る前に止まります．
 

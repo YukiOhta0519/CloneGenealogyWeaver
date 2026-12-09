@@ -134,6 +134,10 @@ fn msccd_pairs_are_recorded_with_the_eof_line_fixed() {
     assert_eq!(config["minTokens"], 20);
     assert_eq!(config["detectionThreshold"], 0.7);
     assert_eq!(config["tokenizer"], "Java");
+    assert_eq!(
+        config["languageExtensionName"],
+        serde_json::json!([".java"])
+    );
     assert!(
         config["java_version"]
             .as_str()
@@ -161,6 +165,43 @@ fn msccd_pairs_are_recorded_with_the_eof_line_fixed() {
         "{pairs:#?}"
     );
     assert_eq!(pairs_of(&dir, &two), pairs);
+}
+
+#[test]
+fn files_of_every_extension_are_passed_to_msccd() {
+    let Some(msccd) = msccd_dir() else {
+        return;
+    };
+    let dir = TempDir::new("msccd-extensions");
+    let root = repo(&dir, "repo");
+    let one = commit(
+        &root,
+        &[
+            ("src/A.java", Some(&class("A"))),
+            ("src/B.jx", Some(&class("B"))),
+            ("src/C.txt", Some(&class("C"))),
+        ],
+        "one",
+    );
+    let output = record_config(
+        &dir,
+        &root,
+        &format!("{one}\n"),
+        &config(&msccd, "languageExtensionName = [\".java\", \".jx\"]\n"),
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let pairs = pairs_of(&dir, &one);
+    assert!(
+        pairs.contains(
+            &r#"{"a":{"path":"src/A.java","start":1,"end":33},"b":{"path":"src/B.jx","start":1,"end":33},"labels":{},"similarity":null}"#.to_string()
+        ),
+        "{pairs:#?}"
+    );
+    assert!(
+        pairs.iter().all(|pair| !pair.contains("C.txt")),
+        "{pairs:#?}"
+    );
 }
 
 #[test]
@@ -233,8 +274,20 @@ fn settings_that_cannot_work_stop_before_recording() {
     let root = repo(&dir, "repo");
     let head = git(&root, &["rev-parse", "HEAD"]);
     dir.write("empty.reserved", "");
+    dir.write("some.reserved", "if\n");
     let mut cases = vec![
-        ("tokenizer = \"Python\"\n", "supports only \"Java\""),
+        (
+            "tokenizer = \"Python3\"\n",
+            "needs `keywordsList` for tokenizer \"Python3\"",
+        ),
+        (
+            "tokenizer = \"../Java\"\n",
+            "must be letters, digits, or `_`",
+        ),
+        (
+            "tokenizer = \"NoSuchGrammar\"\nkeywordsList = \"some.reserved\"\n",
+            "NoSuchGrammar_tokenizer.jar",
+        ),
         ("keywordsList = \"empty.reserved\"\n", "is empty"),
         (
             "keywordsList = \"missing.reserved\"\n",
@@ -246,6 +299,15 @@ fn settings_that_cannot_work_stop_before_recording() {
         (
             "languageExtensionName = \".a,b\"\n",
             "languageExtensionName",
+        ),
+        (
+            "languageExtensionName = [\".ts\", \".d.ts\"]\n",
+            "ending with",
+        ),
+        ("languageExtensionName = []\n", "at least one extension"),
+        (
+            "languageExtensionName = [\".java\", 1]\n",
+            "a string or an array of strings",
         ),
         (
             "java = \"cgweave-no-such-java\"\n",

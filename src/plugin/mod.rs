@@ -154,6 +154,29 @@ impl<'a> Items<'a> {
         }
     }
 
+    /// 1 つの文字列も受け付けるのは，値が 1 つのときに配列で書かせないためである
+    pub fn strings(&self, key: &str) -> Result<Option<Vec<&'a str>>> {
+        let bad = || {
+            format!(
+                "{} `{key}` of {} must be a string or an array of strings",
+                self.label, self.plugin
+            )
+        };
+        match self.rest.get(key) {
+            None => Ok(None),
+            Some(toml::Value::String(text)) => Ok(Some(vec![text.as_str()])),
+            Some(toml::Value::Array(values)) => match values
+                .iter()
+                .map(toml::Value::as_str)
+                .collect::<Option<Vec<_>>>()
+            {
+                Some(texts) => Ok(Some(texts)),
+                None => bail!(bad()),
+            },
+            Some(_) => bail!(bad()),
+        }
+    }
+
     /// 整数も受け付けるのは，TOML では `1` が整数になり，`1.0` と書かせないためである
     pub fn number(&self, key: &str) -> Result<Option<f64>> {
         match self.rest.get(key) {
