@@ -285,6 +285,13 @@ fn matching_extension<'e>(path: &[u8], extensions: &'e [String]) -> Option<&'e s
         .map(String::as_str)
 }
 
+/// 空のファイルも含める．どちらもトークンが無いからである．
+fn is_blank(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0b' | b'\x0c'))
+}
+
 fn hex_sha256(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
@@ -318,13 +325,29 @@ impl Detector for Msccd {
         call: &PluginCall,
         scope: &[Vec<u8>],
     ) -> Result<Vec<RawPair>, PluginError> {
-        let files: Vec<(&[u8], &str)> = scope
-            .iter()
-            .filter_map(|path| {
-                matching_extension(path, &self.extensions)
-                    .map(|extension| (path.as_slice(), extension))
-            })
-            .collect();
+        let mut files: Vec<(&[u8], &str)> = Vec::new();
+        let mut blank = 0;
+        for path in scope {
+            let Some(extension) = matching_extension(path, &self.extensions) else {
+                continue;
+            };
+            let target = call.work_tree.join(OsStr::from_bytes(path));
+            let bytes = std::fs::read(&target)
+                .map_err(failed(&format!("cannot read {}", target.display())))?;
+            // 渡さないのは，Python3 の tokenizer が空白だけで改行で終わらないファイルで止まらなくなり，
+            // 空白だけのファイルにはトークンが無く，渡さなくてもペアが変わらないからである．
+            if is_blank(&bytes) {
+                blank += 1;
+                continue;
+            }
+            files.push((path.as_slice(), extension));
+        }
+        if blank > 0 {
+            log::debug!(
+                "did not pass {blank} empty or whitespace-only files to MSCCD in version {}",
+                call.commit
+            );
+        }
         if files.is_empty() {
             return Ok(Vec::new());
         }
@@ -625,6 +648,16 @@ mod tests {
         assert_eq!(matching_extension(b"src/a.js", &extensions), Some(".js"));
         assert_eq!(matching_extension(b"src/a.cjs", &extensions), None);
         assert_eq!(matching_extension(b"src/a.JS", &extensions), None);
+    }
+
+    #[test]
+    fn only_files_without_tokens_are_blank() {
+        for bytes in [&b""[..], b" ", b"\t", b"\n ", b"\r\n ", b" \n", b"\x0b\x0c"] {
+            assert!(is_blank(bytes), "{bytes:?}");
+        }
+        for bytes in [&b"pass"[..], b"# c\n ", b"\n\npass\n", b"\xef\xbb\xbf"] {
+            assert!(!is_blank(bytes), "{bytes:?}");
+        }
     }
 
     #[test]

@@ -204,6 +204,75 @@ fn files_of_every_extension_are_passed_to_msccd() {
     );
 }
 
+/// 13 行で LF で終わる
+fn python_module(name: &str) -> String {
+    format!(
+        "def {name}(values, offset):
+    total = 0
+    for i in range(len(values)):
+        v = values[i]
+        if v > offset:
+            total += v * 2
+        else:
+            total -= v + offset
+    result = []
+    for v in values:
+        result.append(str(v) + name)
+    return total + len(result)
+
+"
+    )
+}
+
+#[test]
+fn whitespace_only_files_do_not_stop_the_python_tokenizer() {
+    let Some(msccd) = msccd_dir() else {
+        return;
+    };
+    if !msccd.join("tokenizers/Python3/Python3_tokenizer.jar").exists() {
+        eprintln!("skipped: {} has no Python3 tokenizer", msccd.display());
+        return;
+    }
+    let dir = TempDir::new("msccd-blank");
+    let root = repo(&dir, "repo");
+    // 改行で終わらない空白だけのファイルを渡すと，Python3 の tokenizer は終わらない
+    let one = commit(
+        &root,
+        &[
+            ("pkg/__init__.py", Some(" ")),
+            ("pkg/a.py", Some(&python_module("a"))),
+            ("pkg/b.py", Some(&python_module("b"))),
+        ],
+        "one",
+    );
+    let keywords = msccd.join("grammarDefinations/python3/Python3.reserved");
+    let output = record_config(
+        &dir,
+        &root,
+        &format!("{one}\n"),
+        &config(
+            &msccd,
+            &format!(
+                "timeout_secs = 60\ntokenizer = \"Python3\"\nkeywordsList = {:?}\nlanguageExtensionName = \".py\"\n",
+                keywords.to_str().unwrap()
+            ),
+        ),
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let conn = open(&dir);
+    assert_eq!(rows(&conn, "SELECT status FROM version"), [["ok"]]);
+    let pairs = pairs_of(&dir, &one);
+    assert!(
+        pairs.iter().any(|pair| pair.contains("pkg/a.py") && pair.contains("pkg/b.py")),
+        "{pairs:#?}"
+    );
+    assert!(
+        pairs.iter().all(|pair| !pair.contains("__init__.py")),
+        "{pairs:#?}"
+    );
+}
+
 #[test]
 fn tokenizer_threads_do_not_change_the_pairs() {
     let Some(msccd) = msccd_dir() else {
