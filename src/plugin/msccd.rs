@@ -401,6 +401,14 @@ impl Detector for Msccd {
         self.run(call, "detector", &detector_args)?;
         let pairs = read(call.temp_dir, "pairs.file", "the detector")?;
         let pairs = read_pairs(&pairs, &bags).map_err(bad_output("pairs.file"))?;
+        let (pairs, zero_ends) = drop_zero_ends(pairs);
+        for ((file, start), count) in &zero_ends {
+            log::warn!(
+                "MSCCD ended the fragment of {} from line {start} on line 0 in version {}; dropped {count} pairs with it",
+                String::from_utf8_lossy(files[*file].0),
+                call.commit
+            );
+        }
 
         let mut counts: HashMap<usize, LineCount> = HashMap::new();
         let mut raw = Vec::new();
@@ -472,6 +480,32 @@ fn read(dir: &Path, name: &str, writer: &str) -> Result<Vec<u8>, PluginError> {
             format!("cannot read {}: {err}", path.display())
         },
     })
+}
+
+/// 落とした bag の，ファイルの番号と開始行から，落としたペアの数への表
+type DroppedBags = BTreeMap<(usize, i64), usize>;
+
+/// 終了行が 0 の bag を含むペアを落とし，落とした bag ごとに，落としたペアの数を返す．
+/// 落とすのは，MSCCD の tokenizer がそうした bag を出すからである．tokenizer は，bag の終わりの構文木の節点の番号が，
+/// EOF のトークンの番号と同じなら，終わりを 1 つ前の節点に戻す．2 つの番号は数え方が違うので，たまたま同じになった bag で戻る．
+/// 戻った先が規則の節点だと，その行は 0 になる．本当の終了行は分からないので，直さずに落とす．
+/// 終了行が 0 でなく開始行より前の片は落とさない．観測していない形を，ツールの確かめで止めて知らせるためである．
+fn drop_zero_ends(pairs: Vec<(Bag, Bag)>) -> (Vec<(Bag, Bag)>, DroppedBags) {
+    let mut dropped = BTreeMap::new();
+    let kept = pairs
+        .into_iter()
+        .filter(|(x, y)| {
+            let mut keep = true;
+            for bag in [x, y] {
+                if bag.end == 0 {
+                    *dropped.entry((bag.file, bag.start)).or_insert(0) += 1;
+                    keep = false;
+                }
+            }
+            keep
+        })
+        .collect();
+    (kept, dropped)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -724,6 +758,25 @@ mod tests {
         assert_eq!(first_fields(b"a@ @b", b"@ @", 8), [&b"a"[..], b"b"]);
         assert_eq!(first_fields(b"3: :9", b": :", 3), [&b"3"[..], b"9"]);
         assert_eq!(first_fields(b"", b"@ @", 3), [&b""[..]]);
+    }
+
+    #[test]
+    fn pairs_with_a_bag_ending_on_line_zero_are_dropped() {
+        let bag = |file, start, end| Bag { file, start, end };
+        let (kept, dropped) = drop_zero_ends(vec![
+            (bag(0, 1, 0), bag(1, 1, 0)),
+            (bag(0, 1, 22), bag(1, 1, 22)),
+            (bag(0, 1, 0), bag(1, 1, 22)),
+            (bag(0, 3, 2), bag(1, 1, 22)),
+        ]);
+        assert_eq!(
+            kept,
+            [
+                (bag(0, 1, 22), bag(1, 1, 22)),
+                (bag(0, 3, 2), bag(1, 1, 22))
+            ]
+        );
+        assert_eq!(dropped, BTreeMap::from([((0, 1), 2), ((1, 1), 1)]));
     }
 
     #[test]

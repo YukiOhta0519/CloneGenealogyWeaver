@@ -229,7 +229,10 @@ fn whitespace_only_files_do_not_stop_the_python_tokenizer() {
     let Some(msccd) = msccd_dir() else {
         return;
     };
-    if !msccd.join("tokenizers/Python3/Python3_tokenizer.jar").exists() {
+    if !msccd
+        .join("tokenizers/Python3/Python3_tokenizer.jar")
+        .exists()
+    {
         eprintln!("skipped: {} has no Python3 tokenizer", msccd.display());
         return;
     }
@@ -264,12 +267,116 @@ fn whitespace_only_files_do_not_stop_the_python_tokenizer() {
     assert_eq!(rows(&conn, "SELECT status FROM version"), [["ok"]]);
     let pairs = pairs_of(&dir, &one);
     assert!(
-        pairs.iter().any(|pair| pair.contains("pkg/a.py") && pair.contains("pkg/b.py")),
+        pairs
+            .iter()
+            .any(|pair| pair.contains("pkg/a.py") && pair.contains("pkg/b.py")),
         "{pairs:#?}"
     );
     assert!(
         pairs.iter().all(|pair| !pair.contains("__init__.py")),
         "{pairs:#?}"
+    );
+}
+
+/// 22 行で LF で終わらない．grammars-v4 の TypeScript の文法は，引数の `readonly` を読めない
+const READONLY_CLASS: &str = "import { Base } from \"lib\";
+import { Added } from \"./added\";
+import { Input } from \"./input\";
+import { Change } from \"./change\";
+import { Changed } from \"./changed\";
+
+
+export class Item extends Base {
+
+  constructor(private readonly id: string) {
+    super();
+  }
+
+  create(input: Input) {
+    this.apply(new Added(input));
+  }
+
+  update(change: Change){
+    this.apply(new Changed(change));
+  }
+
+}";
+
+/// `READONLY_CLASS` の後に足すと，34 行で LF で終わる
+const TOTAL_FUNCTION: &str = "
+
+export function total(values: number[], offset: number): number {
+  let sum = 0;
+  for (const v of values) {
+    if (v > offset) {
+      sum += v * 2;
+    } else {
+      sum -= v + offset;
+    }
+  }
+  return sum + values.length;
+}
+";
+
+#[test]
+fn pairs_with_a_fragment_ending_on_line_zero_are_dropped() {
+    let Some(msccd) = msccd_dir() else {
+        return;
+    };
+    let tokenizer = "TypeScript_typescript";
+    if !msccd
+        .join(format!("tokenizers/{tokenizer}/{tokenizer}_tokenizer.jar"))
+        .exists()
+    {
+        eprintln!("skipped: {} has no {tokenizer} tokenizer", msccd.display());
+        return;
+    }
+    let dir = TempDir::new("msccd-zero-end");
+    let root = repo(&dir, "repo");
+    // MSCCD の TypeScript の tokenizer は，a.ts の bag の 1 つを 1 行目から 0 行目にする．
+    // b.ts と c.ts では同じ bag が 1 行目から 10 行目になり，a.ts のその bag とペアになる
+    let longer = format!("{READONLY_CLASS}{TOTAL_FUNCTION}");
+    let one = commit(
+        &root,
+        &[
+            ("src/a.ts", Some(READONLY_CLASS)),
+            ("src/b.ts", Some(&longer)),
+            ("src/c.ts", Some(&longer)),
+        ],
+        "one",
+    );
+    let keywords = msccd.join("grammarDefinations/TypeScript/TypeScript.reserved");
+    let output = record_config(
+        &dir,
+        &root,
+        &format!("{one}\n"),
+        &config(
+            &msccd,
+            &format!(
+                "timeout_secs = 60\ntokenizer = \"{tokenizer}\"\nkeywordsList = {:?}\nlanguageExtensionName = \".ts\"\n",
+                keywords.to_str().unwrap()
+            ),
+        ),
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("src/a.ts from line 1 on line 0 in version"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains("dropped 2 pairs with it"),
+        "{}",
+        stderr(&output)
+    );
+    let conn = open(&dir);
+    assert_eq!(rows(&conn, "SELECT status FROM version"), [["ok"]]);
+    assert_eq!(
+        pairs_of(&dir, &one),
+        [
+            r#"{"a":{"path":"src/b.ts","start":1,"end":34},"b":{"path":"src/c.ts","start":1,"end":34},"labels":{},"similarity":null}"#
+        ]
     );
 }
 
